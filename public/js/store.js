@@ -116,6 +116,9 @@ class Store {
     this._unsubs = [];
     this._listeners = {};
     this._loaded = new Set();
+    this._apptFromDay = null;
+    this._histAppts = new Map();
+    this._histMonths = new Set();
   }
 
   // ---------- Eventos ----------
@@ -153,6 +156,25 @@ class Store {
     const b = this.batch();
     b.set(this.ref(name, id), data, { merge });
     await this.commit(b);
+    if (name === 'appointments' && this._histAppts.has(String(id))) {
+      const prev = this._histAppts.get(String(id));
+      this._histAppts.set(String(id), merge ? { ...prev, ...data, id: String(id) } : { ...data, id: String(id) });
+      this.emit('appointments');
+      this.emit('change', 'appointments');
+    }
+  }
+  syncHistAppt(appt) {
+    if (!appt?.id) return;
+    const id = String(appt.id);
+    if (this._apptFromDay && appt.date && appt.date < this._apptFromDay) {
+      this._histAppts.set(id, { ...appt, id });
+      this.emit('appointments');
+      this.emit('change', 'appointments');
+    } else if (this._histAppts.has(id)) {
+      this._histAppts.delete(id);
+      this.emit('appointments');
+      this.emit('change', 'appointments');
+    }
   }
   async remove(name, id) {
     const b = this.batch();
@@ -193,8 +215,11 @@ class Store {
     this._unsubs.push(onSnapshot(this.ref('config', 'counters'), (s) => { this.counters = s.exists() ? s.data() : {}; }, () => {}));
     this._unsubs.push(onSnapshot(doc(db, 'system', 'announcement'), (s) => { this.announcement = s.exists() ? s.data() : null; this.emit('announcement'); }, () => {}));
     listen(this.col('patients'), 'patients', (s) => { this.patients = rows(s).sort(byName); this._ptMap = null; });
-    // Agenda: desde hace 14 días en adelante (el historial completo se consulta aparte)
+    // Agenda: tiempo real desde hace 14 días en adelante; fechas anteriores se cargan por mes bajo demanda
     const fromDay = dayKey(addDays(new Date(), -14));
+    this._apptFromDay = fromDay;
+    this._histAppts.clear();
+    this._histMonths.clear();
     listen(query(this.col('appointments'), where('date', '>=', fromDay)), 'appointments', (s) => {
       this.appointments = rows(s).sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
     });
@@ -232,6 +257,7 @@ class Store {
     this.tenant = null; this.patients = []; this.appointments = []; this.openConsults = []; this.pending = []; this.products = [];
     this.openShift = null; this.recentSales = []; this.plans = []; this.labOrders = [];
     this.settings = { ...DEFAULT_SETTINGS }; this.security = {}; this.counters = {}; this._pMap = null; this._ptMap = null;
+    this._apptFromDay = null; this._histAppts.clear(); this._histMonths.clear();
   }
 
   // ---------- Ajustes ----------
@@ -299,7 +325,7 @@ class Store {
     if (!this._ptMap) this._ptMap = new Map(this.patients.map((p) => [p.id, p]));
     return this._ptMap.get(id);
   }
-  appointment(id) { return this.appointments.find((a) => a.id === id); }
+  appointment(id) { return this.appointments.find((a) => a.id === id) || this._histAppts.get(String(id)) || null; }
   consult(id) { return this.openConsults.find((c) => c.id === id) || this.pending.find((c) => c.id === id); }
   doctor(id) { return this.settings.doctors.find((d) => d.id === id); }
   get activeDoctors() { return this.settings.doctors.filter((d) => d.active !== false); }
@@ -307,7 +333,50 @@ class Store {
   get activePatients() { return this.patients.filter((p) => p.active !== false); }
 
   // ---------- Agenda ----------
-  apptsOn(day) { return this.appointments.filter((a) => a.date === day); }
+  apptsOn(day) {
+    if (!this._apptFromDay || day >= this._apptFromDay) {
+      return this.appointments.filter((a) => a.date === day);
+    }
+    const map = new Map();
+    this._histAppts.forEach((a) => { if (a.date === day) map.set(a.id, a); });
+    this.appointments.forEach((a) => { if (a.date === day) map.set(a.id, a); });
+    return Array.from(map.values()).sort((a, b) => `${a.date} ${a.time || ''}`.localeCompare(`${b.date} ${b.time || ''}`));
+  }
+  _monthsBetween(fromDay, toDay) {
+    if (!fromDay || !toDay || fromDay > toDay) return [];
+    const out = [];
+    let [y, m] = fromDay.slice(0, 7).split('-').map(Number);
+    const endYm = toDay.slice(0, 7);
+    while (true) {
+      const ym = `${y}-${String(m).padStart(2, '0')}`;
+      out.push(ym);
+      if (ym >= endYm || out.length > 36) break;
+      m += 1;
+      if (m > 12) { m = 1; y += 1; }
+    }
+    return out;
+  }
+  needsApptsRange(fromDay, toDay = fromDay) {
+    if (!this._apptFromDay || !fromDay || fromDay >= this._apptFromDay) return false;
+    const lim = toDay < this._apptFromDay ? toDay : this._apptFromDay;
+    return this._monthsBetween(fromDay, lim).some((ym) => !this._histMonths.has(ym));
+  }
+  async ensureApptsRange(fromDay, toDay = fromDay) {
+    if (!this.tenantId || !this._apptFromDay || !fromDay || fromDay >= this._apptFromDay) return false;
+    const lim = toDay < this._apptFromDay ? toDay : this._apptFromDay;
+    const missing = this._monthsBetween(fromDay, lim).filter((ym) => !this._histMonths.has(ym));
+    if (!missing.length) return false;
+    await Promise.all(missing.map(async (ym) => {
+      try {
+        const list = await this.listBetween('appointments', 'date', `${ym}-01`, `${ym}-31`);
+        list.forEach((a) => this._histAppts.set(a.id, a));
+        this._histMonths.add(ym);
+      } catch (err) {
+        console.error('[store] hist appointments', ym, err);
+      }
+    }));
+    return true;
+  }
   get todayAppts() { return this.apptsOn(todayKey()); }
   get waiting() { return this.todayAppts.filter((a) => a.status === 'espera').sort((a, b) => (a.arrivedAt || '').localeCompare(b.arrivedAt || '')); }
 

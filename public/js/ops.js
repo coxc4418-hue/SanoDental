@@ -252,6 +252,7 @@ export async function saveAppointment(data, id = null) {
     out = { id: ref.id, ...a };
   }
   await store.commit(b);
+  store.syncHistAppt(out);
   return out;
 }
 

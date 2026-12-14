@@ -12,6 +12,7 @@ let viewState = { day: null, mode: 'dia', doctor: 'all' };
 export function mount(el, { params = {} }) {
   const st = viewState;
   let scrolledDay = null;
+  let loadSeq = 0;
   st.day = params.day || st.day || todayKey();
   if (params.mode) st.mode = params.mode;
 
@@ -43,6 +44,18 @@ export function mount(el, { params = {} }) {
     $('#ag-date').value = st.day;
     el.querySelectorAll('[data-m]').forEach((b) => b.classList.toggle('on', b.dataset.m === st.mode));
     const d = fromKey(st.day);
+    if (st.mode === 'dia' || st.mode === 'semana') {
+      const ws = weekStart(d);
+      const rangeFrom = st.mode === 'semana' ? dayKey(ws) : st.day;
+      const rangeTo = st.mode === 'semana' ? dayKey(addDays(ws, 6)) : st.day;
+      if (store.needsApptsRange(rangeFrom, rangeTo)) {
+        $('#ag-sub').textContent = st.mode === 'semana' ? `Semana del ${fmtDate(rangeFrom)} · cargando…` : `${fmtLongDate(d)} · cargando…`;
+        $('#ag-body').innerHTML = `<div style="padding:36px;text-align:center" class="t-sub">Cargando historial de citas…</div>`;
+        const seq = ++loadSeq;
+        store.ensureApptsRange(rangeFrom, rangeTo).then(() => { if (seq === loadSeq && $('#ag-body')) render(); });
+        return;
+      }
+    }
     const dayList = store.apptsOn(st.day).filter(byDoc);
     const act = dayList.filter((a) => ACTIVE_APPT.includes(a.status) || a.status === 'atendida');
     $('#ag-sub').textContent = st.mode === 'semana' ? `Semana del ${fmtDate(dayKey(weekStart(d)))}` : `${fmtLongDate(d)} · ${act.length} cita(s)`;
